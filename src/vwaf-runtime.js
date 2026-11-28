@@ -7,6 +7,7 @@ import {verifyExistingEdgeDevice} from "./domain-device-id.js";
 import {classifyNetworkAttribution} from "./axiom-honeypot.js";
 import {HARD_IDS,UUID,sanitizeEvent} from "./vwaf-policy.js";
 import {canonicalNetworkAddress} from "./vwaf-network.js";
+import {startWafSpan,traceWafSync} from "./vwaf-tracing.js";
 const enc=new TextEncoder();
 export function rollout(request,env){
  const mode=env?.VYNALTH_WAF_MODE,host=new URL(request.url).hostname;
@@ -84,53 +85,63 @@ function eligibleDeviceStatus(request){
 }
 export async function enforceVynalthWaf(request,env,ctx,id){
  const mode=rollout(request,env);if(!mode)return null;
- const host=new URL(request.url).hostname;let event=null;
- const hardDenial=applyVynalthWaf(request,env,id,e=>{event=e});
- const hardRules=(event?.rule_ids||[]).filter(x=>HARD_IDS.includes(x));
- if(event)recordEvent(env,ctx,event);
- // Expanded core-only hosts never allocate actor state or inspect bodies.
- if(!PILOT_HOSTS.includes(host))return hardDenial;
- const category=rateCategory(request);
- const checkDevice=eligibleDeviceStatus(request);
- const stateEnabled=["observe","enforce"].includes(env.VYNALTH_WAF_STATE_MODE);
- const actorMode=mode==="enforce"&&env.VYNALTH_WAF_STATE_MODE==="enforce"?"enforce":"observe";
- let restriction=null,rate=null;
- const regular=stateEnabled&&(category||hardRules.length||checkDevice)&&await budget(env,"VWAF_STATE_BUDGET",host);
- // Reserved, separately limited read-only lane checks a signed Search device
- // even when routine network/rate work is saturated. No state write in this lane.
- const priority=!regular&&stateEnabled&&checkDevice&&!hardDenial&&await budget(env,"VWAF_STATE_BUDGET","device-status:"+host);
- if(regular||priority){
+ const endTotal=startWafSpan(ctx,env,"total");
+ try{
+  const host=new URL(request.url).hostname;let event=null;
+  const hardDenial=traceWafSync(ctx,env,"core",()=>applyVynalthWaf(request,env,id,e=>{event=e}));
+  const hardRules=(event?.rule_ids||[]).filter(x=>HARD_IDS.includes(x));
+  if(event)recordEvent(env,ctx,event);
+  // Expanded core-only hosts never allocate actor state or inspect bodies.
+  if(!PILOT_HOSTS.includes(host))return hardDenial;
+  let restriction=null,rate=null;
+  const endState=startWafSpan(ctx,env,"state");
   try{
-   const actors=(await verifiedActors(request,env,verifyExistingEdgeDevice,{deviceOnly:priority})).filter(a=>category||hardRules.length||a.kind==="device");
-   // Independent device and network results: one unavailable actor cannot hide another's denial.
-   const results=await Promise.allSettled(actors.map(actor=>stateCall(env,"actor-v1:"+actor.key,priority||!category&&!hardRules.length?
-    {op:"actor-status",host,kind:actor.kind}:{op:"actor",host,mode:actorMode,kind:actor.kind,id,category,rules:hardRules})));
-   for(let i=0;i<results.length;i++){
-    const result=results[i],actor=actors[i];
-    if(result.status!=="fulfilled"){console.warn("[VYNALTH WAF] supplemental state unavailable");continue}
-    const r=result.value;if(!r)continue;
-    if(r.candidate)recordEvent(env,ctx,{host,mode:actorMode,action:r.newRestriction?"restriction":"candidate",request_id:id,
-     rule_ids:[r.newRestriction?"VWAF-402":"VWAF-403"],score:100,actor_kind:actor.kind,
-     evidence_sha256:r.evidence?.sha256},r.newRestriction?r.evidence:null);
-    if(r.burst)recordEvent(env,ctx,{host,mode:actorMode,action:"observe",request_id:id,rule_ids:["VWAF-404"],score:80,actor_kind:actor.kind});
-    const rateEnforce=!priority&&actorMode==="enforce"&&ENFORCED_RATE_CATEGORIES.has(category);
-    if(r.newRate)recordEvent(env,ctx,{host,mode:actorMode,action:rateEnforce?"rate_limit":"observe",request_id:id,rule_ids:["VWAF-401"],score:40,actor_kind:actor.kind});
-    if(actorMode==="enforce"&&actor.kind==="device"&&Number.isFinite(r.blockedUntil)&&r.blockedUntil>Date.now())restriction=deny(403,request,Math.ceil((r.blockedUntil-Date.now())/1000));
-    if(rateEnforce&&r.rateExceeded===true){
-     const retry=Math.min(60,Math.max(1,Number(r.retryAfterSeconds)||60));
-     if(!rate||retry>Number(rate.headers.get("Retry-After")))rate=deny(429,request,retry);
-    }
+   const category=rateCategory(request);
+   const checkDevice=eligibleDeviceStatus(request);
+   const stateEnabled=["observe","enforce"].includes(env.VYNALTH_WAF_STATE_MODE);
+   const actorMode=mode==="enforce"&&env.VYNALTH_WAF_STATE_MODE==="enforce"?"enforce":"observe";
+   const regular=stateEnabled&&(category||hardRules.length||checkDevice)&&await budget(env,"VWAF_STATE_BUDGET",host);
+   // Reserved, separately limited read-only lane checks a signed Search device
+   // even when routine network/rate work is saturated. No state write in this lane.
+   const priority=!regular&&stateEnabled&&checkDevice&&!hardDenial&&await budget(env,"VWAF_STATE_BUDGET","device-status:"+host);
+   if(regular||priority){
+    try{
+     const actors=(await verifiedActors(request,env,verifyExistingEdgeDevice,{deviceOnly:priority})).filter(a=>category||hardRules.length||a.kind==="device");
+     // Independent device and network results: one unavailable actor cannot hide another's denial.
+     const results=await Promise.allSettled(actors.map(actor=>stateCall(env,"actor-v1:"+actor.key,priority||!category&&!hardRules.length?
+      {op:"actor-status",host,kind:actor.kind}:{op:"actor",host,mode:actorMode,kind:actor.kind,id,category,rules:hardRules})));
+     for(let i=0;i<results.length;i++){
+      const result=results[i],actor=actors[i];
+      if(result.status!=="fulfilled"){console.warn("[VYNALTH WAF] supplemental state unavailable");continue}
+      const r=result.value;if(!r)continue;
+      if(r.candidate)recordEvent(env,ctx,{host,mode:actorMode,action:r.newRestriction?"restriction":"candidate",request_id:id,
+       rule_ids:[r.newRestriction?"VWAF-402":"VWAF-403"],score:100,actor_kind:actor.kind,
+       evidence_sha256:r.evidence?.sha256},r.newRestriction?r.evidence:null);
+      if(r.burst)recordEvent(env,ctx,{host,mode:actorMode,action:"observe",request_id:id,rule_ids:["VWAF-404"],score:80,actor_kind:actor.kind});
+      const rateEnforce=!priority&&actorMode==="enforce"&&ENFORCED_RATE_CATEGORIES.has(category);
+      if(r.newRate)recordEvent(env,ctx,{host,mode:actorMode,action:rateEnforce?"rate_limit":"observe",request_id:id,rule_ids:["VWAF-401"],score:40,actor_kind:actor.kind});
+      if(actorMode==="enforce"&&actor.kind==="device"&&Number.isFinite(r.blockedUntil)&&r.blockedUntil>Date.now())restriction=deny(403,request,Math.ceil((r.blockedUntil-Date.now())/1000));
+      if(rateEnforce&&r.rateExceeded===true){
+       const retry=Math.min(60,Math.max(1,Number(r.retryAfterSeconds)||60));
+       if(!rate||retry>Number(rate.headers.get("Retry-After")))rate=deny(429,request,retry);
+      }
+     }
+    }catch{console.warn("[VYNALTH WAF] supplemental state unavailable")}
    }
-  }catch{console.warn("[VYNALTH WAF] supplemental state unavailable")}
- }
- const denial=hardDenial||restriction||rate;if(denial)return denial;
- // Only eligible, admitted metadata requests may spend content-inspection work.
- const contentOptions={allowUnframed:env.VYNALTH_WAF_UNFRAMED_CONTENT_ENABLED==="true"};
- if(env.VYNALTH_WAF_CONTENT_ENABLED==="true"&&isWafContentCandidate(request,contentOptions)&&await budget(env,"VWAF_EVENT_BUDGET","content:"+host)){
-  const signals=await inspectWafContent(request,contentOptions);
-  const schemaDenial=schemaResponse(request,signals,mode==="enforce"?env.VYNALTH_WAF_SCHEMA_MODE:"observe");
-  if(signals.length)recordEvent(env,ctx,{host,mode,action:schemaDenial?"block":"observe",request_id:id,rule_ids:signals.map(x=>x.id),score:Math.min(100,signals.reduce((n,s)=>n+s.score,0))});
-  if(schemaDenial)return schemaDenial;
- }
- return null;
+  }finally{endState()}
+  const denial=hardDenial||restriction||rate;if(denial)return denial;
+  // Only eligible, admitted metadata requests may spend content-inspection work.
+  const contentOptions={allowUnframed:env.VYNALTH_WAF_UNFRAMED_CONTENT_ENABLED==="true"};
+  if(env.VYNALTH_WAF_CONTENT_ENABLED==="true"&&isWafContentCandidate(request,contentOptions)&&await budget(env,"VWAF_EVENT_BUDGET","content:"+host)){
+   const endContent=startWafSpan(ctx,env,"content");
+   let signals,schemaDenial;
+   try{
+    signals=await inspectWafContent(request,contentOptions);
+    schemaDenial=schemaResponse(request,signals,mode==="enforce"?env.VYNALTH_WAF_SCHEMA_MODE:"observe");
+   }finally{endContent()}
+   if(signals.length)recordEvent(env,ctx,{host,mode,action:schemaDenial?"block":"observe",request_id:id,rule_ids:signals.map(x=>x.id),score:Math.min(100,signals.reduce((n,s)=>n+s.score,0))});
+   if(schemaDenial)return schemaDenial;
+  }
+  return null;
+ }finally{endTotal()}
 }
