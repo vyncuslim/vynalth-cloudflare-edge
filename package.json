@@ -10,7 +10,9 @@
     "test": "node --test",
     "vwaf:acceptance": "node scripts/vwaf-acceptance.mjs",
     "vwaf:release-gate": "node scripts/vwaf-acceptance.mjs --release",
-    "vwaf:availability": "node scripts/vwaf-availability.mjs"
+    "vwaf:availability": "node scripts/vwaf-availability.mjs",
+    "vwaf:performance-preflight": "node scripts/vwaf-performance-preflight.mjs",
+    "vwaf:cloudflare-span-import": "node scripts/vwaf-cloudflare-span-import.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"
